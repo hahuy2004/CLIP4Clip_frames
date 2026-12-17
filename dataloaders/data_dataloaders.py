@@ -46,6 +46,8 @@ def dataloader_msrvtt_test(args, tokenizer, subset="test"):
         frame_order=args.eval_frame_order,
         slice_framepos=args.slice_framepos,
         video_data_type=args.video_data_type,
+        aug_json_path=getattr(args, "aug_json_path", None),
+        fqs_k=getattr(args, "fqs_k", 2),
     )
     dataloader_msrvtt = DataLoader(
         msrvtt_testset,

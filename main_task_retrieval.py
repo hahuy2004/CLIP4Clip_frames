@@ -12,14 +12,10 @@ from metrics import compute_metrics, tensor_text_to_video_metrics, tensor_video_
 import time
 import argparse
 from modules.tokenization_clip import SimpleTokenizer as ClipTokenizer
-from modules.file_utils import PYTORCH_PRETRAINED_BERT_CACHE
-from modules.modeling import CLIP4Clip
-from modules.optimization import BertAdam
+from modules.query_aggregation import Aggregator, aggregate_query_scores
 
 from util import parallel_apply, get_logger
 from dataloaders.data_dataloaders import DATALOADER_DICT
-
-torch.distributed.init_process_group(backend="nccl")
 
 global logger
 
@@ -78,7 +74,8 @@ def get_args(description='CLIP4Clip on Retrieval Task'):
     parser.add_argument("--datatype", default="msrvtt", type=str, help="Point the dataset to finetune.")
 
     parser.add_argument("--world_size", default=0, type=int, help="distribted training")
-    parser.add_argument("--local_rank", default=0, type=int, help="distribted training")
+    parser.add_argument("--local_rank", "--local-rank", default=int(os.environ.get("LOCAL_RANK", 0)),
+                        type=int, help="distribted training")
     parser.add_argument("--rank", default=0, type=int, help="distribted training")
     parser.add_argument('--coef_lr', type=float, default=1., help='coefficient for bert branch.')
     parser.add_argument('--use_mil', action='store_true', help="Whether use MIL as Miech et. al. (2020).")
@@ -108,6 +105,12 @@ def get_args(description='CLIP4Clip on Retrieval Task'):
                         help="choice a similarity header.")
 
     parser.add_argument("--pretrained_clip_name", default="ViT-B/32", type=str, help="Choose a CLIP version")
+    parser.add_argument("--aug_json_path", type=str, default=None,
+                        help="MSRVTT augmentation JSON; enables IGSA during evaluation only.")
+    parser.add_argument("--fqs_k", type=int, default=2,
+                        help="Number of augmented queries, excluding the original query.")
+    parser.add_argument("--aggregation_strategy", type=int, default=1, choices=[1, 2, 3, 4],
+                        help="IGSA: 1=Weighted RRF, 2=Average, 3=Majority Voting, 4=Max.")
 
     args = parser.parse_args()
 
@@ -120,6 +123,13 @@ def get_args(description='CLIP4Clip on Retrieval Task'):
             args.gradient_accumulation_steps))
     if not args.do_train and not args.do_eval:
         raise ValueError("At least one of `do_train` or `do_eval` must be True.")
+    if args.aug_json_path is not None:
+        if args.datatype != "msrvtt":
+            raise ValueError("--aug_json_path currently supports --datatype msrvtt only.")
+        if args.fqs_k < 1:
+            raise ValueError("--fqs_k must be >= 1 when --aug_json_path is provided.")
+        if not os.path.isfile(args.aug_json_path):
+            raise FileNotFoundError("Augmentation JSON not found: {}".format(args.aug_json_path))
 
     args.batch_size = int(args.batch_size / args.gradient_accumulation_steps)
 
@@ -171,6 +181,8 @@ def init_device(args, local_rank):
     return device, n_gpu
 
 def init_model(args, device, n_gpu, local_rank):
+    from modules.file_utils import PYTORCH_PRETRAINED_BERT_CACHE
+    from modules.modeling import CLIP4Clip
 
     if args.init_model:
         model_state_dict = torch.load(args.init_model, map_location='cpu')
@@ -186,6 +198,7 @@ def init_model(args, device, n_gpu, local_rank):
     return model
 
 def prep_optimizer(args, model, num_train_optimization_steps, device, n_gpu, local_rank, coef_lr=1.):
+    from modules.optimization import BertAdam
 
     if hasattr(model, 'module'):
         model = model.module
@@ -247,6 +260,9 @@ def save_best_model(args, model, type_name="best_result"):
     return output_model_file
 
 def load_model(epoch, args, n_gpu, device, model_file=None):
+    from modules.file_utils import PYTORCH_PRETRAINED_BERT_CACHE
+    from modules.modeling import CLIP4Clip
+
     if model_file is None or len(model_file) == 0:
         model_file = os.path.join(args.output_dir, "pytorch_model.bin.{}".format(epoch))
     if os.path.exists(model_file):
@@ -369,6 +385,14 @@ def _run_on_single_gpu(model, batch_list_t, batch_list_v, batch_sequence_output_
     return sim_matrix
 
 def eval_epoch(args, model, test_dataloader, device, n_gpu):
+    if len(test_dataloader) == 0:
+        raise ValueError("The evaluation dataloader is empty.")
+    augmented = getattr(args, "aug_json_path", None) is not None
+    if augmented:
+        if getattr(test_dataloader.dataset, "query_variants", None) is None:
+            raise ValueError("IGSA requested but the evaluation dataset has no augmented queries.")
+        logger.info("[IGSA] 1 original + %d augmented queries; strategy: %s",
+                    args.fqs_k, Aggregator(args.aggregation_strategy).strategy_name)
 
     if hasattr(model, 'module'):
         model = model.module.to(device)
@@ -455,6 +479,13 @@ def eval_epoch(args, model, test_dataloader, device, n_gpu):
         for bid, batch in enumerate(test_dataloader):
             batch = tuple(t.to(device) for t in batch)
             input_ids, input_mask, segment_ids, video, video_mask = batch
+            if augmented:
+                if input_ids.ndim != 3 or input_ids.shape[1] != args.fqs_k + 1:
+                    raise ValueError("IGSA text shape must be (batch, 1 + fqs_k, max_words)")
+                # Keep sample-major order: q0-original, q0-aug1, ..., q1-original.
+                input_ids = input_ids.reshape(-1, input_ids.shape[-1])
+                input_mask = input_mask.reshape(-1, input_mask.shape[-1])
+                segment_ids = segment_ids.reshape(-1, segment_ids.shape[-1])
 
             if multi_sentence_:
                 # multi-sentences retrieval means: one clip has two or more descriptions.
@@ -487,15 +518,16 @@ def eval_epoch(args, model, test_dataloader, device, n_gpu):
         # 2. calculate the similarity
         # ----------------------------------
         if n_gpu > 1:
-            device_ids = list(range(n_gpu))
+            # Do not dispatch empty text splits when there are fewer batches than GPUs.
+            device_ids = list(range(min(n_gpu, len(batch_list_t))))
             batch_list_t_splits = []
             batch_list_v_splits = []
             batch_t_output_splits = []
             batch_v_output_splits = []
             bacth_len = len(batch_list_t)
-            split_len = (bacth_len + n_gpu - 1) // n_gpu
             for dev_id in device_ids:
-                s_, e_ = dev_id * split_len, (dev_id + 1) * split_len
+                s_ = dev_id * bacth_len // len(device_ids)
+                e_ = (dev_id + 1) * bacth_len // len(device_ids)
                 if dev_id == 0:
                     batch_list_t_splits.append(batch_list_t[s_:e_])
                     batch_list_v_splits.append(batch_list_v)
@@ -524,6 +556,12 @@ def eval_epoch(args, model, test_dataloader, device, n_gpu):
         else:
             sim_matrix = _run_on_single_gpu(model, batch_list_t, batch_list_v, batch_sequence_output_list, batch_visual_output_list)
             sim_matrix = np.concatenate(tuple(sim_matrix), axis=0)
+
+    if augmented:
+        logger.info("[IGSA] Raw similarity matrix: %s", sim_matrix.shape)
+        sim_matrix = aggregate_query_scores(
+            sim_matrix, len(test_dataloader.dataset), args.fqs_k, args.aggregation_strategy)
+        logger.info("[IGSA] Aggregated similarity matrix: %s", sim_matrix.shape)
 
     if multi_sentence_:
         logger.info("before reshape, sim matrix size: {} x {}".format(sim_matrix.shape[0], sim_matrix.shape[1]))
@@ -559,6 +597,9 @@ def eval_epoch(args, model, test_dataloader, device, n_gpu):
 def main():
     global logger
     args = get_args()
+    # Initialize after parsing so --help/argument validation needs no NCCL group.
+    # Both torchrun (LOCAL_RANK) and the legacy launcher are supported.
+    torch.distributed.init_process_group(backend="nccl")
     args = set_seed_logger(args)
     device, n_gpu = init_device(args, args.local_rank)
 

@@ -111,6 +111,85 @@ main_task_retrieval.py --do_train --num_thread_reader=0 \
 --pretrained_clip_name ViT-B/32
 ```
 
+### MSRVTT evaluation with IGSA (original + augmented queries)
+
+The MSRVTT eval loader now accepts the same three flags as `0_CLIPKG4Vid_MUSE`:
+`--aug_json_path`, `--fqs_k`, and `--aggregation_strategy`. No retraining is
+needed. Without `--aug_json_path`, evaluation stays original-query-only.
+This port currently supports **MSRVTT only**, with either frames or raw videos.
+Training inputs/loss are unchanged; if the flags are present during training,
+they affect validation/test evaluation and therefore best-checkpoint selection.
+
+For Linux/Colab, run this from the **CLIP4Clip_frames** repo directory:
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+DATA_PATH=/content/CLIPKG4Vid_Mamba/datasets/MSRVTT/msrvtt_data
+FRAMES_PATH=/content/MSRVTT_frames                  # change to your frames root
+CHECKPOINT=/content/CLIP4Clip_frames/ckpts/your_run/best_result.bin  # change this
+
+python -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=1 \
+  main_task_retrieval.py \
+  --do_eval --datatype msrvtt \
+  --val_csv "${DATA_PATH}/MSRVTT_JSFUSION_test.csv" \
+  --features_path "${FRAMES_PATH}" --video_data_type frames \
+  --init_model "${CHECKPOINT}" \
+  --output_dir ckpts/eval_msrvtt_igsa \
+  --num_thread_reader 2 --batch_size_val 16 \
+  --max_words 32 --max_frames 12 \
+  --feature_framerate 1 --slice_framepos 2 \
+  --loose_type --linear_patch 2d --sim_header meanP \
+  --pretrained_clip_name ViT-B/32 \
+  --aug_json_path "${DATA_PATH}/MSRVTT_query_augmentation_haveKG_k_6_captions.json" \
+  --fqs_k 6 \
+  --aggregation_strategy 1
+```
+
+- Set `--init_model` to a **CLIP4Clip checkpoint**, not MUSE/Mamba weights.
+  Match `--sim_header`, `--linear_patch`, CLIP backbone, frame count and text
+  length to the checkpoint's training settings. The command above assumes
+  ViT-B/32, meanP, 2d, 12 frames and 32 tokens.
+- `--features_path` is the frames root: `<root>/videoXXXX/*.jpg`, not a
+  features pickle or video directory. For `.mp4`/`.webm`, use `--video_data_type video`.
+- MSRVTT evaluation reads captions directly from `--val_csv`; `--train_csv`
+  and `--data_path` are not required for `--do_eval`.
+- `--fqs_k 6` means **1 original + 6 augmented queries**. Videos are not
+  replicated for the augmented texts. Text scores are fused before metrics,
+  yielding the usual `N queries x N videos` matrix.
+- Strategy 1 matches MUSE's active harmonic Weighted RRF:
+  weights `1, 0.5, 0.25, 0.5/3, ...`, smoothing constant `1`.
+  Strategies 2/3/4 are mean, majority voting with original-score tie-break,
+  and max. There is no narration branch or MUSE-specific score normalization.
+- JSON format: `{"video123": {"cap_1": {"original": "...", "augment": ["...", "..."]}}}`.
+  The original caption is matched exactly. Like MUSE, missing matches use the
+  first caption; missing variants repeat the original, **with a warning**.
+  A nonexistent JSON file is an error, not a silent baseline fallback.
+- Baseline comparison: run the same command/checkpoint/split without the last
+  three IGSA arguments and use a different `--output_dir`.
+- Logs and both T2V/V2T metrics are in `<output_dir>/log.txt`. If GPU memory
+  is insufficient, reduce `--batch_size_val` to 8 or 4.
+- Use a CUDA Linux/Colab environment: the original entry point uses NCCL.
+  `torch.distributed.run` is the `torchrun` launcher (requires modern PyTorch);
+  on old PyTorch, use `python -m torch.distributed.launch --nproc_per_node=1`.
+
+A configurable equivalent is provided:
+
+```bash
+FRAMES_PATH=/content/MSRVTT_frames \
+INIT_MODEL=/content/CLIP4Clip_frames/ckpts/your_run/best_result.bin \
+bash scripts/eval_msrvtt_igsa.sh
+```
+
+Override `DATA_PATH`, `AUG_JSON_PATH`, `OUTPUT_DIR`, `SIM_HEADER`, `CLIP_NAME`,
+`MAX_WORDS`, `MAX_FRAMES`, `BATCH_SIZE_VAL`, `FQS_K` or `AGGREGATION_STRATEGY`
+as needed. Set `AUG_JSON_PATH=""` for baseline evaluation.
+
+Run the CPU regression tests (no checkpoint/dataset downloads needed):
+
+```bash
+python -B -m unittest discover -s tests -v
+```
+
 ### MSVD
 ```sh
 DATA_PATH=[Your MSVD data and videos path]

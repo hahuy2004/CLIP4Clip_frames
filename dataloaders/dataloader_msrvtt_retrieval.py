@@ -13,6 +13,7 @@ import random
 import torch
 from dataloaders.rawvideo_util import RawVideoExtractor
 from dataloaders.rawframes_util import RawFrameExtractor
+from dataloaders.query_augmentation import load_query_variants
 
 class MSRVTT_DataLoader(Dataset):
     """MSRVTT dataset loader."""
@@ -28,6 +29,8 @@ class MSRVTT_DataLoader(Dataset):
             frame_order=0,
             slice_framepos=0,
             video_data_type='video',
+            aug_json_path=None,
+            fqs_k=2,
     ):
         self.data = pd.read_csv(csv_path)
         self.features_path = features_path
@@ -35,6 +38,13 @@ class MSRVTT_DataLoader(Dataset):
         self.max_words = max_words
         self.max_frames = max_frames
         self.tokenizer = tokenizer
+        self.fqs_k = fqs_k
+        self.query_variants = None
+        if aug_json_path is not None:
+            self.query_variants = load_query_variants(
+                aug_json_path, self.data['video_id'].values,
+                self.data['sentence'].values, fqs_k,
+            )
         # 0: ordinary order; 1: reverse order; 2: random order.
         self.frame_order = frame_order
         assert self.frame_order in [0, 1, 2]
@@ -54,16 +64,16 @@ class MSRVTT_DataLoader(Dataset):
     def __len__(self):
         return len(self.data)
 
-    def _get_text(self, video_id, sentence):
+    def _get_text(self, video_id, sentence, sentences=None):
         choice_video_ids = [video_id]
-        n_caption = len(choice_video_ids)
+        sentences = [sentence] if sentences is None else sentences
 
-        k = n_caption
-        pairs_text = np.zeros((k, self.max_words), dtype=np.long)
-        pairs_mask = np.zeros((k, self.max_words), dtype=np.long)
-        pairs_segment = np.zeros((k, self.max_words), dtype=np.long)
+        k = len(sentences)
+        pairs_text = np.zeros((k, self.max_words), dtype=np.int64)
+        pairs_mask = np.zeros((k, self.max_words), dtype=np.int64)
+        pairs_segment = np.zeros((k, self.max_words), dtype=np.int64)
 
-        for i, video_id in enumerate(choice_video_ids):
+        for i, sentence in enumerate(sentences):
             words = self.tokenizer.tokenize(sentence)
 
             words = [self.SPECIAL_TOKEN["CLS_TOKEN"]] + words
@@ -90,7 +100,7 @@ class MSRVTT_DataLoader(Dataset):
         return pairs_text, pairs_mask, pairs_segment, choice_video_ids
 
     def _get_rawvideo(self, choice_video_ids):
-        video_mask = np.zeros((len(choice_video_ids), self.max_frames), dtype=np.long)
+        video_mask = np.zeros((len(choice_video_ids), self.max_frames), dtype=np.int64)
         max_video_length = [0] * len(choice_video_ids)
 
         # Pair x L x T x 3 x H x W
@@ -137,7 +147,7 @@ class MSRVTT_DataLoader(Dataset):
         return video, video_mask
 
     def _get_rawframes(self, choice_video_ids):
-        video_mask = np.zeros((len(choice_video_ids), self.max_frames), dtype=np.long)
+        video_mask = np.zeros((len(choice_video_ids), self.max_frames), dtype=np.int64)
         max_video_length = [0] * len(choice_video_ids)
 
         # Pair x L x T x 3 x H x W
@@ -185,7 +195,9 @@ class MSRVTT_DataLoader(Dataset):
         video_id = self.data['video_id'].values[idx]
         sentence = self.data['sentence'].values[idx]
 
-        pairs_text, pairs_mask, pairs_segment, choice_video_ids = self._get_text(video_id, sentence)
+        sentences = None if self.query_variants is None else self.query_variants[idx]
+        pairs_text, pairs_mask, pairs_segment, choice_video_ids = self._get_text(
+            video_id, sentence, sentences=sentences)
         
         # Choose between raw video or raw frames based on video_data_type
         if self.video_data_type == 'video':
